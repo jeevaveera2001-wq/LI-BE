@@ -208,9 +208,12 @@ export const login = async (req, res) => {
 
 export const register = async (req, res) => {
   try {
-    const { name, email, mobile, password } = req.body || {};
+    const { name, email, mobile, password, signupFeePaid, signupPaymentRef } = req.body || {};
     if (!name || !email || !password) {
       return res.status(400).json({ success: false, error: 'Name, email, and password required' });
+    }
+    if (Number(signupFeePaid) < 1 || !signupPaymentRef) {
+      return res.status(402).json({ success: false, error: '₹1 registration fee payment is required to complete sign-up' });
     }
 
     const cleanEmail = email.toLowerCase().trim();
@@ -225,6 +228,8 @@ export const register = async (req, res) => {
       mobile: (mobile || '').trim(),
       passwordHash,
       role: 'user',
+      signupFeePaid: Number(signupFeePaid) || 1,
+      signupPaymentRef: String(signupPaymentRef),
       createdAt: new Date().toISOString()
     };
 

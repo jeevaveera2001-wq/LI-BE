@@ -331,31 +331,42 @@ async function fetchLiquipediaIndiaUpcoming(gameFilter = 'ALL') {
   return results;
 }
 
-// GET /api/ai-fetch/tournaments?game=ALL|BGMI|FREEFIRE|VALORANT
-// Strictly fetches UPCOMING official India tournaments from 2026-12-14 up to 2027-12-30
+// GET /api/ai-fetch/tournaments?game=ALL|BGMI|FREEFIRE|VALORANT&q=...&includePrevious=true|false
 router.get('/tournaments', async (req, res) => {
   try {
     const game = String(req.query.game || 'ALL').toUpperCase();
+    const customQ = String(req.query.q || '').trim();
+    const includePrevious = String(req.query.includePrevious || 'true') === 'true';
 
-    const [newsItems, wikiItems, ytBgmi, ytFf, ytPubg] = await Promise.all([
+    const ytQuery1 = customQ
+      ? `${customQ} India tournament`
+      : game === 'BGMI'
+      ? 'BGMI India tournament highlights finals'
+      : game === 'FREEFIRE'
+      ? 'Free Fire India tournament FFWS finals'
+      : game === 'VALORANT'
+      ? 'Valorant Challengers South Asia India tournament'
+      : 'BGMI India tournament highlights finals';
+
+    const [newsItems, wikiItems, ytPrimary, ytFf, ytPubg] = await Promise.all([
       fetchGoogleNewsIndiaUpcoming(game),
       fetchLiquipediaIndiaUpcoming(game),
-      game === 'ALL' || game === 'BGMI' ? searchYouTubeReal('BGMI India tournament highlights finals') : Promise.resolve([]),
-      game === 'ALL' || game === 'FREEFIRE' ? searchYouTubeReal('Free Fire India tournament FFWS finals') : Promise.resolve([]),
-      game === 'ALL' || game === 'PUBG' ? searchYouTubeReal('PUBG Mobile PMGC esports tournament') : Promise.resolve([])
+      searchYouTubeReal(ytQuery1),
+      !customQ && (game === 'ALL' || game === 'FREEFIRE') ? searchYouTubeReal('Free Fire India tournament FFWS finals') : Promise.resolve([]),
+      !customQ && (game === 'ALL' || game === 'PUBG') ? searchYouTubeReal('PUBG Mobile PMGC esports tournament') : Promise.resolve([])
     ]);
 
-    const ytItems = [...ytBgmi, ...ytFf, ...ytPubg];
+    const ytItems = [...ytPrimary, ...ytFf, ...ytPubg];
 
     const ytMapped = (ytItems || []).map((v) => ({
       id: v.id,
       title: v.title,
       game: detectGame(v.title, game === 'ALL' ? 'BGMI' : game),
-      status: 'LIVE',
+      status: includePrevious && (v.title.includes('2025') || v.title.includes('2026') || v.title.toLowerCase().includes('finals')) ? 'PREVIOUS / HIGHLIGHT' : 'LIVE',
       region: 'India',
       format: 'YouTube Official / Live Stream',
       cardImage: v.thumbnail,
-      dateWindow: 'Live & Upcoming • India',
+      dateWindow: customQ ? `Search: ${customQ}` : 'Live, Upcoming & Previous • India',
       sourceName: v.channelName || 'YouTube Official',
       sourceUrl: v.url,
       youtubeUrl: v.url,
@@ -568,15 +579,19 @@ async function searchInstagramReal(query = 'BGMI esports India') {
       idx += 1;
     }
 
-    const enrichedFb = await Promise.all(
+    const enrichedSocial = await Promise.all(
       results.map(async (item) => {
         const meta = await fetchOfficialMetadata(item.url);
-        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
-        return { ...item, url: meta.finalUrl || item.url, thumbnail: meta.cardImage };
+        // Fall back to profile picture (channelLogo) if cover image is unavailable
+        return {
+          ...item,
+          url: meta?.finalUrl || item.url,
+          thumbnail: meta?.cardImage || item.channelLogo
+        };
       })
     );
 
-    return enrichedFb.filter(Boolean);
+    return enrichedSocial.filter((item) => item && item.thumbnail);
   } catch (err) {
     console.warn('[Social Searcher] Instagram search warning:', err.message);
     return [];
@@ -627,15 +642,19 @@ async function searchFacebookReal(query = 'BGMI live tournament India') {
       idx += 1;
     }
 
-    const enrichedFb = await Promise.all(
+    const enrichedSocial = await Promise.all(
       results.map(async (item) => {
         const meta = await fetchOfficialMetadata(item.url);
-        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
-        return { ...item, url: meta.finalUrl || item.url, thumbnail: meta.cardImage };
+        // Fall back to profile picture (channelLogo) if cover image is unavailable
+        return {
+          ...item,
+          url: meta?.finalUrl || item.url,
+          thumbnail: meta?.cardImage || item.channelLogo
+        };
       })
     );
 
-    return enrichedFb.filter(Boolean);
+    return enrichedSocial.filter((item) => item && item.thumbnail);
   } catch (err) {
     console.warn('[Social Searcher] Facebook search warning:', err.message);
     return [];

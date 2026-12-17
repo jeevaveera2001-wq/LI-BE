@@ -1,6 +1,7 @@
 import express from 'express';
 import nodemailer from 'nodemailer';
 import { tournamentsList } from './tournaments.routes.js';
+import { connectToDatabase } from '../config/db.js';
 
 const router = express.Router();
 const OFFICIAL_LT_EMAIL = (process.env.GMAIL_USER || 'livetournaments.in@gmail.com').trim();
@@ -1019,12 +1020,38 @@ async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
       return true;
     }).slice(0, 8);
 
+    // Store newly generated blogs in MongoDB & merge with archived blogs (old + new stored)
+    let allStoredBlogs = verifiedBlogs;
+    try {
+      const { db } = await connectToDatabase();
+      const col = db.collection('esports_blogs');
+      for (const blog of verifiedBlogs) {
+        await col.updateOne(
+          { sourceUrl: blog.sourceUrl },
+          { $setOnInsert: blog },
+          { upsert: true }
+        );
+      }
+      const archived = await col.find({}).sort({ publishedAt: -1 }).limit(100).toArray();
+      if (archived.length > 0) {
+        const seenArchiveCovers = new Set();
+        allStoredBlogs = archived.filter((b) => {
+          const k = (b.coverImage || '').split('?')[0].toLowerCase();
+          if (!k || seenArchiveCovers.has(k)) return false;
+          seenArchiveCovers.add(k);
+          return true;
+        });
+      }
+    } catch (dbErr) {
+      console.warn('[Esports News] MongoDB archive warning:', dbErr.message);
+    }
+
     const now = Date.now();
     dailyEsportsBlogsCache = {
       lastGeneratedAt: new Date(now).toISOString(),
       nextRunAt: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
-      count: verifiedBlogs.length,
-      blogs: verifiedBlogs
+      count: allStoredBlogs.length,
+      blogs: allStoredBlogs
     };
 
     if (sendReminder && verifiedBlogs.length > 0) {

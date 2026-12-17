@@ -887,55 +887,116 @@ async function fetchEsportsNewsArticleDetails(rawUrl) {
 }
 
 async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const q = encodeURIComponent(
-      '(site:esportsinsider.com OR site:afkgaming.com OR site:talkesport.com OR site:dotesports.com OR site:chess.com OR site:liquipedia.net) esports tournament news'
+  const directFeeds = [
+    { url: 'https://www.talkesport.com/feed/', sourceName: 'TalkEsport' },
+    { url: 'https://www.chess.com/rss/news', sourceName: 'Chess.com Official' }
+  ];
+
+  const stripHtml = (html = '') =>
+    decodeHtmlEntities(
+      String(html)
+        .replace(/<!\[CDATA\[|\]\]>/g, '')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
     );
-    const rssUrl = `https://news.google.com/rss/search?q=${q}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const resp = await fetch(rssUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'LiveTournaments.in/1.0 (+https://livetournaments.in)' }
-    });
-    if (!resp.ok) return dailyEsportsBlogsCache;
-    const xml = await resp.text();
-    const candidates = [];
-    const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-    let match;
-    while ((match = itemRegex.exec(xml)) !== null && candidates.length < 18) {
-      const block = match[1];
-      const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '';
-      const rawLink = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '';
-      const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
-      const rawSource = block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] || 'Official Esports';
-      const title = decodeHtmlEntities(rawTitle).replace(/\s+-\s+[^-]+$/, '').trim();
-      const url = decodeHtmlEntities(rawLink);
-      if (title && url) {
-        candidates.push({
-          title,
-          url,
-          sourceName: decodeHtmlEntities(rawSource),
-          publishedAt: rawPubDate ? new Date(rawPubDate).toISOString() : new Date().toISOString()
-        });
-      }
-    }
+
+  try {
+    const feedItems = [];
+    await Promise.all(
+      directFeeds.map(async (feed) => {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 7000);
+        try {
+          const resp = await fetch(feed.url, {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+          });
+          if (!resp.ok) return;
+          const xml = await resp.text();
+          const itemRegex = /<item>([\s\S]*?)<\/item>/g;
+          let match;
+          let count = 0;
+          while ((match = itemRegex.exec(xml)) !== null && count < 8) {
+            const block = match[1];
+            const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '';
+            const rawLink = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '';
+            const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+            const rawContent = block.match(/<content:encoded>([\s\S]*?)<\/content:encoded>/)?.[1] || '';
+            const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+
+            const mediaImg =
+              block.match(/<media:content[^>]+url=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+              block.match(/<enclosure[^>]+url=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+              block.match(/<media:thumbnail[^>]+url=["'](https?:\/\/[^"']+)["']/i)?.[1] ||
+              '';
+
+            const inlineImgs = [];
+            const imgRe = /<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi;
+            let im;
+            while ((im = imgRe.exec(rawContent + ' ' + rawDesc)) !== null && inlineImgs.length < 4) {
+              if (!im[1].includes('avatar') && !im[1].includes('emoji')) inlineImgs.push(im[1]);
+            }
+
+            const title = stripHtml(rawTitle);
+            const url = stripHtml(rawLink);
+            const body = stripHtml(rawContent || rawDesc);
+
+            if (title && url && body.length >= 50) {
+              feedItems.push({
+                title,
+                url,
+                sourceName: feed.sourceName,
+                publishedAt: rawPubDate ? new Date(rawPubDate).toISOString() : new Date().toISOString(),
+                rssImage: mediaImg || inlineImgs[0] || '',
+                extraImages: inlineImgs.slice(1, 4),
+                rssBody: body
+              });
+              count += 1;
+            }
+          }
+        } catch (e) {
+          console.warn(`[Esports News] Feed warning (${feed.url}):`, e.message);
+        } finally {
+          clearTimeout(t);
+        }
+      })
+    );
 
     const enriched = await Promise.all(
-      candidates.map(async (item, idx) => {
-        const details = await fetchEsportsNewsArticleDetails(item.url);
-        if (!details) return null; // Enforces Check 1 (coverImage), Check 2 (title), Check 3 (body)
+      feedItems.map(async (item, idx) => {
+        let coverImage = item.rssImage;
+        let body = item.rssBody;
+        let extraImages = item.extraImages || [];
+        let finalUrl = item.url;
+
+        if (!coverImage || body.length < 100) {
+          const details = await fetchEsportsNewsArticleDetails(item.url);
+          if (details) {
+            coverImage = coverImage || details.coverImage;
+            body = details.body.length > body.length ? details.body : body;
+            extraImages = extraImages.length > 0 ? extraImages : details.extraImages;
+            finalUrl = details.finalUrl || finalUrl;
+          }
+        }
+
+        if (!coverImage || !coverImage.startsWith('http') || !item.title || !body || body.length < 50) {
+          return null;
+        }
+
         return {
           id: `news_blog_${Date.now()}_${idx}`,
           title: item.title,
           category: 'Esports News',
-          coverImage: details.coverImage,
-          image: details.coverImage,
-          extraImages: details.extraImages,
-          excerpt: details.body.slice(0, 180) + (details.body.length > 180 ? '...' : ''),
-          content: details.body,
+          coverImage,
+          image: coverImage,
+          extraImages,
+          excerpt: body.slice(0, 180) + (body.length > 180 ? '...' : ''),
+          content: body,
           sourceName: item.sourceName,
-          sourceUrl: details.finalUrl,
+          sourceUrl: finalUrl,
           author: 'LiveTournaments.in Esports News Desk',
           publishedAt: item.publishedAt,
           date: new Date(item.publishedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
@@ -943,7 +1004,7 @@ async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
             hasCoverImage: true,
             hasHeading: true,
             hasBody: true,
-            extraImagesCount: details.extraImages.length
+            extraImagesCount: extraImages.length
           }
         };
       })
@@ -982,8 +1043,6 @@ async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
   } catch (err) {
     console.warn('[Esports News] Daily blog generation warning:', err.message);
     return dailyEsportsBlogsCache;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

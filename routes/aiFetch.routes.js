@@ -109,7 +109,14 @@ async function fetchOfficialMetadata(targetUrl) {
       html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i) ||
       html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i);
     const imgUrl = ogMatch?.[1]?.trim();
-    if (!imgUrl || !imgUrl.startsWith('http') || imgUrl.includes('googleusercontent.com/s2/favicons') || imgUrl.includes('logo') && imgUrl.endsWith('.svg')) {
+    if (
+      !imgUrl ||
+      !imgUrl.startsWith('http') ||
+      imgUrl.includes('googleusercontent.com') ||
+      imgUrl.includes('google.com') ||
+      imgUrl.includes('gstatic.com') ||
+      (imgUrl.includes('logo') && imgUrl.endsWith('.svg'))
+    ) {
       return null;
     }
 
@@ -152,10 +159,10 @@ function getGameCardImage(game = '') {
 
 function detectGame(text = '', fallbackGame = 'BGMI') {
   const lower = text.toLowerCase();
-  if (lower.includes('bgmi') || lower.includes('battlegrounds mobile india')) return 'BGMI';
-  if (lower.includes('free fire')) return 'Free Fire MAX';
+  if (lower.includes('bgmi') || lower.includes('battlegrounds mobile india') || lower.includes('bmps') || lower.includes('bgis')) return 'BGMI';
+  if (lower.includes('free fire') || lower.includes('ffws') || lower.includes('ffic')) return 'Free Fire MAX';
   if (lower.includes('valorant') || lower.includes('vcl south asia')) return 'Valorant';
-  if (lower.includes('pubg')) return 'PUBG Mobile';
+  if (lower.includes('pubg') || lower.includes('pmgc') || lower.includes('pmwc') || lower.includes('pmgo')) return 'PUBG Mobile';
   if (lower.includes('counter-strike') || lower.includes('cs2')) return 'Counter-Strike 2';
   return fallbackGame;
 }
@@ -330,19 +337,15 @@ router.get('/tournaments', async (req, res) => {
   try {
     const game = String(req.query.game || 'ALL').toUpperCase();
 
-    const [newsItems, wikiItems, ytItems] = await Promise.all([
+    const [newsItems, wikiItems, ytBgmi, ytFf, ytPubg] = await Promise.all([
       fetchGoogleNewsIndiaUpcoming(game),
       fetchLiquipediaIndiaUpcoming(game),
-      searchYouTubeReal(
-        game === 'BGMI'
-          ? 'BGMI India tournament live 2026 2027'
-          : game === 'FREEFIRE'
-          ? 'Free Fire India tournament live 2026 2027'
-          : game === 'VALORANT'
-          ? 'Valorant India Challengers tournament 2026 2027'
-          : 'BGMI Free Fire PUBG Mobile India tournament 2026 2027'
-      )
+      game === 'ALL' || game === 'BGMI' ? searchYouTubeReal('BGMI India tournament highlights finals') : Promise.resolve([]),
+      game === 'ALL' || game === 'FREEFIRE' ? searchYouTubeReal('Free Fire India tournament FFWS finals') : Promise.resolve([]),
+      game === 'ALL' || game === 'PUBG' ? searchYouTubeReal('PUBG Mobile PMGC esports tournament') : Promise.resolve([])
     ]);
+
+    const ytItems = [...ytBgmi, ...ytFf, ...ytPubg];
 
     const ytMapped = (ytItems || []).map((v) => ({
       id: v.id,
@@ -389,7 +392,19 @@ router.get('/tournaments', async (req, res) => {
         };
       })
     );
-    const verifiedWithCover = [...ytMapped, ...enriched.filter(Boolean)];
+    const combinedVerified = [...ytMapped, ...enriched.filter(Boolean)];
+    const seenCoverImages = new Set();
+    const seenFinalTitles = new Set();
+    const verifiedWithCover = combinedVerified.filter((item) => {
+      if (!item.cardImage || !item.cardImage.startsWith('http')) return false;
+      if (item.cardImage.includes('googleusercontent.com') || item.cardImage.includes('gstatic.com')) return false;
+      const imgKey = item.cardImage.split('?')[0].toLowerCase();
+      const titleKey = (item.title || '').trim().toLowerCase();
+      if (seenCoverImages.has(imgKey) || seenFinalTitles.has(titleKey)) return false;
+      seenCoverImages.add(imgKey);
+      seenFinalTitles.add(titleKey);
+      return true;
+    });
 
     return res.status(200).json({
       success: true,

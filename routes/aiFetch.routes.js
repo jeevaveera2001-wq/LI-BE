@@ -22,22 +22,53 @@ function createResearchMailTransporter() {
   });
 }
 
-async function sendSocialResearchEmailDigest({ query, platform, ytCount, igCount, fbCount, results, triggerType = 'Manual Search' }) {
+async function dispatchEmailViaHttpsOrSmtp({ type, subject, text, userEmail, userName, details }) {
+  // 1. Try HTTPS relay on Vercel first (works on Render where raw SMTP ports 25/465/587 are blocked)
+  try {
+    const relayResp = await fetch('https://lt-fe.vercel.app/api/notify-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type, subject, text, userEmail, userName, details })
+    });
+    if (relayResp.ok) {
+      const data = await relayResp.json();
+      if (data?.success) return true;
+    }
+  } catch (e) {}
+
+  // 2. Fallback to direct SMTP (works locally)
   try {
     const transporter = createResearchMailTransporter();
     if (!transporter) return false;
+    await transporter.sendMail({
+      from: `"LiveTournaments.in AI Research" <${OFFICIAL_LT_EMAIL}>`,
+      to: OFFICIAL_LT_EMAIL,
+      subject,
+      text
+    });
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+async function sendSocialResearchEmailDigest({ query, platform, ytCount, igCount, fbCount, results, triggerType = 'Manual Search' }) {
+  try {
     const topLines = (results || []).slice(0, 10).map(
       (r, i) => `${i + 1}. [${r.platform.toUpperCase()}] ${r.channelName} — ${r.title}\n   Link: ${r.url}`
     ).join('\n\n');
 
-    await transporter.sendMail({
-      from: `"LiveTournaments.in AI Research" <${OFFICIAL_LT_EMAIL}>`,
-      to: OFFICIAL_LT_EMAIL,
+    const sent = await dispatchEmailViaHttpsOrSmtp({
+      type: `SOCIAL_SEARCHER_${triggerType.toUpperCase()}`,
       subject: `[LT.IN Social Searcher • ${triggerType}] "${query}" (YT: ${ytCount}, IG: ${igCount}, FB: ${fbCount})`,
+      userEmail: OFFICIAL_LT_EMAIL,
+      userName: 'AI Social Searcher',
       text: `LiveTournaments.in Social Media Research Report (India Only)\n\nTrigger: ${triggerType}\nQuery: ${query}\nPlatform: ${platform}\nTimestamp: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST\nCounts -> YouTube: ${ytCount} | Instagram: ${igCount} | Facebook: ${fbCount}\n\nTop Results:\n\n${topLines || 'No results found.'}`
     });
-    console.log(`[Social Searcher] Research email dispatched to ${OFFICIAL_LT_EMAIL} (${triggerType})`);
-    return true;
+    if (sent) {
+      console.log(`[Social Searcher] Research email dispatched to ${OFFICIAL_LT_EMAIL} (${triggerType})`);
+    }
+    return sent;
   } catch (err) {
     console.warn('[Social Searcher] Email dispatch warning:', err.message);
     return false;
@@ -58,10 +89,10 @@ function decodeHtmlEntities(str = '') {
     .trim();
 }
 
-async function fetchOfficialOgImage(targetUrl) {
+async function fetchOfficialMetadata(targetUrl) {
   if (!targetUrl || !targetUrl.startsWith('http')) return null;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+  const timeout = setTimeout(() => controller.abort(), 4000);
   try {
     const resp = await fetch(targetUrl, {
       redirect: 'follow',
@@ -78,10 +109,32 @@ async function fetchOfficialOgImage(targetUrl) {
       html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i) ||
       html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i);
     const imgUrl = ogMatch?.[1]?.trim();
-    if (imgUrl && imgUrl.startsWith('http') && !imgUrl.includes('googleusercontent.com/s2/favicons')) {
-      return imgUrl;
+    if (!imgUrl || !imgUrl.startsWith('http') || imgUrl.includes('googleusercontent.com/s2/favicons') || imgUrl.includes('logo') && imgUrl.endsWith('.svg')) {
+      return null;
     }
-    return null;
+
+    // Verify the cover image actually loads (HTTP 200 & image/* content-type)
+    const imgCtrl = new AbortController();
+    const imgTimeout = setTimeout(() => imgCtrl.abort(), 3000);
+    try {
+      const imgResp = await fetch(imgUrl, { method: 'HEAD', redirect: 'follow', signal: imgCtrl.signal });
+      const cType = imgResp.headers.get('content-type') || '';
+      if (!imgResp.ok || (cType && !cType.startsWith('image/'))) return null;
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(imgTimeout);
+    }
+
+    const ytMatch = html.match(/https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=|@|channel\/|c\/)[^\s"'<>]+|youtu\.be\/[^\s"'<>]+)/i);
+    const igMatch = html.match(/https?:\/\/(?:www\.)?instagram\.com\/[^\s"'<>]+/i);
+
+    return {
+      finalUrl: resp.url || targetUrl,
+      cardImage: imgUrl,
+      youtubeUrl: ytMatch?.[0] || '',
+      instagramUrl: igMatch?.[0] || ''
+    };
   } catch (e) {
     return null;
   } finally {
@@ -277,10 +330,37 @@ router.get('/tournaments', async (req, res) => {
   try {
     const game = String(req.query.game || 'ALL').toUpperCase();
 
-    const [newsItems, wikiItems] = await Promise.all([
+    const [newsItems, wikiItems, ytItems] = await Promise.all([
       fetchGoogleNewsIndiaUpcoming(game),
-      fetchLiquipediaIndiaUpcoming(game)
+      fetchLiquipediaIndiaUpcoming(game),
+      searchYouTubeReal(
+        game === 'BGMI'
+          ? 'BGMI India tournament live 2026 2027'
+          : game === 'FREEFIRE'
+          ? 'Free Fire India tournament live 2026 2027'
+          : game === 'VALORANT'
+          ? 'Valorant India Challengers tournament 2026 2027'
+          : 'BGMI Free Fire PUBG Mobile India tournament 2026 2027'
+      )
     ]);
+
+    const ytMapped = (ytItems || []).map((v) => ({
+      id: v.id,
+      title: v.title,
+      game: detectGame(v.title, game === 'ALL' ? 'BGMI' : game),
+      status: 'LIVE',
+      region: 'India',
+      format: 'YouTube Official / Live Stream',
+      cardImage: v.thumbnail,
+      dateWindow: 'Live & Upcoming • India',
+      sourceName: v.channelName || 'YouTube Official',
+      sourceUrl: v.url,
+      youtubeUrl: v.url,
+      channelLogo: v.channelLogo || '',
+      publishedAt: new Date().toISOString(),
+      officialVerified: true,
+      hasOfficialSiteImage: true
+    }));
 
     const combined = [...newsItems, ...wikiItems];
     const seenTitles = new Set();
@@ -291,16 +371,25 @@ router.get('/tournaments', async (req, res) => {
       return true;
     });
 
-    // Fetch real official og:image / twitter:image from each tournament's source site in parallel
-    await Promise.all(
+    // Fetch & verify real official cover image + social/YouTube links from each web tournament's site;
+    // exclude any item that does NOT have a proper verified cover image (never use generic placeholders).
+    const enriched = await Promise.all(
       deduplicated.map(async (item) => {
-        const scrapedImg = await fetchOfficialOgImage(item.sourceUrl);
-        if (scrapedImg) {
-          item.cardImage = scrapedImg;
-          item.hasOfficialSiteImage = true;
+        const meta = await fetchOfficialMetadata(item.sourceUrl);
+        if (!meta || !meta.cardImage || meta.cardImage.includes('google.com') || meta.cardImage.includes('gstatic.com')) {
+          return null;
         }
+        return {
+          ...item,
+          sourceUrl: meta.finalUrl || item.sourceUrl,
+          cardImage: meta.cardImage,
+          youtubeUrl: meta.youtubeUrl || '',
+          instagramUrl: meta.instagramUrl || '',
+          hasOfficialSiteImage: true
+        };
       })
     );
+    const verifiedWithCover = [...ytMapped, ...enriched.filter(Boolean)];
 
     return res.status(200).json({
       success: true,
@@ -311,8 +400,8 @@ router.get('/tournaments', async (req, res) => {
         to: '2027-12-30'
       },
       fetchedAt: new Date().toISOString(),
-      count: deduplicated.length,
-      tournaments: deduplicated
+      count: verifiedWithCover.length,
+      tournaments: verifiedWithCover
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -464,14 +553,15 @@ async function searchInstagramReal(query = 'BGMI esports India') {
       idx += 1;
     }
 
-    await Promise.all(
+    const enrichedFb = await Promise.all(
       results.map(async (item) => {
-        const og = await fetchOfficialOgImage(item.url);
-        if (og) item.thumbnail = og;
+        const meta = await fetchOfficialMetadata(item.url);
+        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
+        return { ...item, url: meta.finalUrl || item.url, thumbnail: meta.cardImage };
       })
     );
 
-    return results;
+    return enrichedFb.filter(Boolean);
   } catch (err) {
     console.warn('[Social Searcher] Instagram search warning:', err.message);
     return [];
@@ -522,14 +612,15 @@ async function searchFacebookReal(query = 'BGMI live tournament India') {
       idx += 1;
     }
 
-    await Promise.all(
+    const enrichedFb = await Promise.all(
       results.map(async (item) => {
-        const og = await fetchOfficialOgImage(item.url);
-        if (og) item.thumbnail = og;
+        const meta = await fetchOfficialMetadata(item.url);
+        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
+        return { ...item, url: meta.finalUrl || item.url, thumbnail: meta.cardImage };
       })
     );
 
-    return results;
+    return enrichedFb.filter(Boolean);
   } catch (err) {
     console.warn('[Social Searcher] Facebook search warning:', err.message);
     return [];
@@ -637,23 +728,23 @@ router.get('/social-research', async (req, res) => {
 router.post('/notify-email', async (req, res) => {
   try {
     const { type, subject, details, userEmail, userName } = req.body || {};
-    const transporter = createResearchMailTransporter();
-    if (!transporter) {
-      return res.status(500).json({ success: false, error: 'Mail transporter not configured' });
-    }
-
     const cleanType = String(type || 'PLATFORM_REQUEST').toUpperCase();
     const detailLines = details && typeof details === 'object'
       ? Object.entries(details).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n')
       : String(details || '');
 
-    await transporter.sendMail({
-      from: `"LiveTournaments.in Alerts" <${OFFICIAL_LT_EMAIL}>`,
-      to: OFFICIAL_LT_EMAIL,
+    const sent = await dispatchEmailViaHttpsOrSmtp({
+      type: cleanType,
       subject: subject || `[LT.IN ${cleanType}] New Request from ${userName || userEmail || 'User'}`,
+      userEmail,
+      userName,
+      details,
       text: `LiveTournaments.in Immediate Request Alert\n\nType: ${cleanType}\nUser: ${userName || 'N/A'} (${userEmail || 'N/A'})\nTime: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST\n\nDetails:\n${detailLines}`
     });
 
+    if (!sent) {
+      return res.status(500).json({ success: false, error: 'Failed to dispatch email' });
+    }
     return res.status(200).json({ success: true, deliveredTo: OFFICIAL_LT_EMAIL });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });

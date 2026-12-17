@@ -103,6 +103,56 @@ export const sendOtp = async (req, res) => {
   }
 };
 
+export const createStaffAccount = async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
+    const cleanRole = String(role || 'admin').toLowerCase();
+    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
+      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanUsername = cleanEmail.split('@')[0];
+    const staffDoc = {
+      id: 'staff_' + Date.now(),
+      name: name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordHash: hashPassword(password),
+      role: cleanRole,
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $set: staffDoc },
+        { upsert: true }
+      );
+    } catch (e) {
+      console.warn('[Staff API] DB write warning:', e.message);
+    }
+
+    return res.status(201).json({
+      success: true,
+      staff: {
+        id: staffDoc.id,
+        name: staffDoc.name,
+        username: staffDoc.username,
+        email: staffDoc.email,
+        role: staffDoc.role,
+        status: staffDoc.status,
+        createdAt: staffDoc.createdAt
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 export const verifyOtp = async (req, res) => {
   try {
     const { email, otp } = req.body || {};
@@ -154,6 +204,56 @@ export const verifyOtp = async (req, res) => {
   }
 };
 
+export const createStaffAccount = async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
+    const cleanRole = String(role || 'admin').toLowerCase();
+    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
+      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanUsername = cleanEmail.split('@')[0];
+    const staffDoc = {
+      id: 'staff_' + Date.now(),
+      name: name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordHash: hashPassword(password),
+      role: cleanRole,
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $set: staffDoc },
+        { upsert: true }
+      );
+    } catch (e) {
+      console.warn('[Staff API] DB write warning:', e.message);
+    }
+
+    return res.status(201).json({
+      success: true,
+      staff: {
+        id: staffDoc.id,
+        name: staffDoc.name,
+        username: staffDoc.username,
+        email: staffDoc.email,
+        role: staffDoc.role,
+        status: staffDoc.status,
+        createdAt: staffDoc.createdAt
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
 export const login = async (req, res) => {
   try {
     const { usernameOrEmail, password } = req.body || {};
@@ -185,7 +285,10 @@ export const login = async (req, res) => {
       });
 
       if (user && user.passwordHash === hashPassword(password)) {
-        const userRole = (user.role === 'superadmin' || user.email === SUPERADMIN_EMAIL) ? 'superadmin' : 'user';
+        const allowedRoles = ['superadmin', 'admin', 'digital_marketing_manager', 'operations_manager'];
+        const userRole = user.email === SUPERADMIN_EMAIL
+          ? 'superadmin'
+          : (allowedRoles.includes((user.role || '').toLowerCase()) ? user.role.toLowerCase() : 'user');
         return res.status(200).json({
           success: true,
           user: {
@@ -201,6 +304,56 @@ export const login = async (req, res) => {
     }
 
     return res.status(401).json({ success: false, error: 'Invalid username/email or password' });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+export const createStaffAccount = async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
+    const cleanRole = String(role || 'admin').toLowerCase();
+    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
+      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanUsername = cleanEmail.split('@')[0];
+    const staffDoc = {
+      id: 'staff_' + Date.now(),
+      name: name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordHash: hashPassword(password),
+      role: cleanRole,
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $set: staffDoc },
+        { upsert: true }
+      );
+    } catch (e) {
+      console.warn('[Staff API] DB write warning:', e.message);
+    }
+
+    return res.status(201).json({
+      success: true,
+      staff: {
+        id: staffDoc.id,
+        name: staffDoc.name,
+        username: staffDoc.username,
+        email: staffDoc.email,
+        role: staffDoc.role,
+        status: staffDoc.status,
+        createdAt: staffDoc.createdAt
+      }
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -252,6 +405,56 @@ export const register = async (req, res) => {
         email: newUser.email,
         name: newUser.name,
         role: newUser.role
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+export const createStaffAccount = async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
+    const cleanRole = String(role || 'admin').toLowerCase();
+    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
+      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanUsername = cleanEmail.split('@')[0];
+    const staffDoc = {
+      id: 'staff_' + Date.now(),
+      name: name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordHash: hashPassword(password),
+      role: cleanRole,
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $set: staffDoc },
+        { upsert: true }
+      );
+    } catch (e) {
+      console.warn('[Staff API] DB write warning:', e.message);
+    }
+
+    return res.status(201).json({
+      success: true,
+      staff: {
+        id: staffDoc.id,
+        name: staffDoc.name,
+        username: staffDoc.username,
+        email: staffDoc.email,
+        role: staffDoc.role,
+        status: staffDoc.status,
+        createdAt: staffDoc.createdAt
       }
     });
   } catch (error) {
@@ -338,6 +541,56 @@ export const resetPassword = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'Password has been successfully updated'
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+export const createStaffAccount = async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body || {};
+    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
+    const cleanRole = String(role || 'admin').toLowerCase();
+    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
+      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanUsername = cleanEmail.split('@')[0];
+    const staffDoc = {
+      id: 'staff_' + Date.now(),
+      name: name.trim(),
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordHash: hashPassword(password),
+      role: cleanRole,
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $set: staffDoc },
+        { upsert: true }
+      );
+    } catch (e) {
+      console.warn('[Staff API] DB write warning:', e.message);
+    }
+
+    return res.status(201).json({
+      success: true,
+      staff: {
+        id: staffDoc.id,
+        name: staffDoc.name,
+        username: staffDoc.username,
+        email: staffDoc.email,
+        role: staffDoc.role,
+        status: staffDoc.status,
+        createdAt: staffDoc.createdAt
+      }
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });

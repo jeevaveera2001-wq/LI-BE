@@ -7,8 +7,57 @@ const SUPERADMIN_EMAIL = 'superadmin@lt.in';
 const SUPERADMIN_PASS = 'SuperAdmin@21';
 const PASSWORD_SALT = 'livetournaments_esports_2026_salt';
 
-// In-memory OTP storage
+// In-memory OTP storage & 24-hour failed attempt lockout storage
 const activeOtps = new Map();
+const failedAuthAttempts = new Map();
+const LOCKOUT_DURATION_MS = 24 * 60 * 60 * 1000;
+const MAX_FAILED_ATTEMPTS = 3;
+
+async function checkLockout(key) {
+  const cleanKey = String(key || '').toLowerCase().trim();
+  if (!cleanKey) return null;
+  const mem = failedAuthAttempts.get(cleanKey);
+  if (mem && mem.lockedUntil && Date.now() < mem.lockedUntil) {
+    return mem.lockedUntil;
+  }
+  try {
+    const { db } = await connectToDatabase();
+    const doc = await db.collection('auth_lockouts').findOne({ key: cleanKey });
+    if (doc && doc.lockedUntil && Date.now() < doc.lockedUntil) {
+      failedAuthAttempts.set(cleanKey, { count: doc.count || MAX_FAILED_ATTEMPTS, lockedUntil: doc.lockedUntil });
+      return doc.lockedUntil;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function recordFailedAttempt(key) {
+  const cleanKey = String(key || '').toLowerCase().trim();
+  if (!cleanKey) return { locked: false, count: 0 };
+  const prev = failedAuthAttempts.get(cleanKey) || { count: 0, lockedUntil: null };
+  const nextCount = (prev.lockedUntil && Date.now() >= prev.lockedUntil ? 0 : prev.count) + 1;
+  const lockedUntil = nextCount >= MAX_FAILED_ATTEMPTS ? Date.now() + LOCKOUT_DURATION_MS : null;
+  failedAuthAttempts.set(cleanKey, { count: nextCount, lockedUntil });
+  try {
+    const { db } = await connectToDatabase();
+    await db.collection('auth_lockouts').updateOne(
+      { key: cleanKey },
+      { $set: { key: cleanKey, count: nextCount, lockedUntil, updatedAt: new Date().toISOString() } },
+      { upsert: true }
+    );
+  } catch (e) {}
+  return { locked: Boolean(lockedUntil), count: nextCount, lockedUntil };
+}
+
+async function clearFailedAttempts(key) {
+  const cleanKey = String(key || '').toLowerCase().trim();
+  if (!cleanKey) return;
+  failedAuthAttempts.delete(cleanKey);
+  try {
+    const { db } = await connectToDatabase();
+    await db.collection('auth_lockouts').deleteOne({ key: cleanKey });
+  } catch (e) {}
+}
 
 function hashPassword(password) {
   return crypto.createHash('sha256').update(password + PASSWORD_SALT).digest('hex');
@@ -103,56 +152,6 @@ export const sendOtp = async (req, res) => {
   }
 };
 
-export const createStaffAccount = async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body || {};
-    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
-    const cleanRole = String(role || 'admin').toLowerCase();
-    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
-      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
-    }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanUsername = cleanEmail.split('@')[0];
-    const staffDoc = {
-      id: 'staff_' + Date.now(),
-      name: name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: cleanRole,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $set: staffDoc },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.warn('[Staff API] DB write warning:', e.message);
-    }
-
-    return res.status(201).json({
-      success: true,
-      staff: {
-        id: staffDoc.id,
-        name: staffDoc.name,
-        username: staffDoc.username,
-        email: staffDoc.email,
-        role: staffDoc.role,
-        status: staffDoc.status,
-        createdAt: staffDoc.createdAt
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
-};
-
 export const verifyOtp = async (req, res) => {
   try {
     const { email, otp } = req.body || {};
@@ -161,6 +160,13 @@ export const verifyOtp = async (req, res) => {
     }
 
     const cleanEmail = email.toLowerCase().trim();
+    const lockedUntil = await checkLockout(cleanEmail);
+    if (lockedUntil) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many failed attempts. Your account is locked for 24 hours. Please try again tomorrow.'
+      });
+    }
     const cleanOtp = String(otp).replace(/\D/g, '').trim();
 
     // 1. Check MongoDB Atlas record
@@ -175,8 +181,20 @@ export const verifyOtp = async (req, res) => {
         if (mongoRecord.otp === cleanOtp) {
           await db.collection('otps').deleteOne({ email: cleanEmail });
           activeOtps.delete(cleanEmail);
+          await clearFailedAttempts(cleanEmail);
           return res.status(200).json({ success: true, message: 'Email verified successfully' });
         }
+        const attempt = await recordFailedAttempt(cleanEmail);
+        if (attempt.locked) {
+          return res.status(429).json({
+            success: false,
+            error: '3 incorrect OTP attempts detected. Your account is locked for 24 hours.'
+          });
+        }
+        return res.status(400).json({
+          success: false,
+          error: `Invalid verification code (${attempt.count}/${MAX_FAILED_ATTEMPTS} attempts before 24-hour lockout)`
+        });
       }
     } catch (e) {
       console.warn('[Auth API] MongoDB OTP check warning:', e.message);
@@ -194,61 +212,22 @@ export const verifyOtp = async (req, res) => {
     }
 
     if (record.otp !== cleanOtp) {
-      return res.status(400).json({ success: false, error: 'Invalid verification code' });
+      const attempt = await recordFailedAttempt(cleanEmail);
+      if (attempt.locked) {
+        return res.status(429).json({
+          success: false,
+          error: '3 incorrect OTP attempts detected. Your account is locked for 24 hours.'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        error: `Invalid verification code (${attempt.count}/${MAX_FAILED_ATTEMPTS} attempts before 24-hour lockout)`
+      });
     }
 
     activeOtps.delete(cleanEmail);
+    await clearFailedAttempts(cleanEmail);
     return res.status(200).json({ success: true, message: 'Email verified successfully' });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
-};
-
-export const createStaffAccount = async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body || {};
-    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
-    const cleanRole = String(role || 'admin').toLowerCase();
-    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
-      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
-    }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanUsername = cleanEmail.split('@')[0];
-    const staffDoc = {
-      id: 'staff_' + Date.now(),
-      name: name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: cleanRole,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $set: staffDoc },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.warn('[Staff API] DB write warning:', e.message);
-    }
-
-    return res.status(201).json({
-      success: true,
-      staff: {
-        id: staffDoc.id,
-        name: staffDoc.name,
-        username: staffDoc.username,
-        email: staffDoc.email,
-        role: staffDoc.role,
-        status: staffDoc.status,
-        createdAt: staffDoc.createdAt
-      }
-    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -262,9 +241,17 @@ export const login = async (req, res) => {
     }
 
     const cleanInput = usernameOrEmail.toLowerCase().trim();
+    const lockedUntil = await checkLockout(cleanInput);
+    if (lockedUntil) {
+      return res.status(429).json({
+        success: false,
+        error: 'Account locked for 24 hours due to 3 failed login or OTP attempts. Please try again tomorrow.'
+      });
+    }
 
     // Super Admin direct match check
     if ((cleanInput === SUPERADMIN_USERNAME || cleanInput === SUPERADMIN_EMAIL) && password === SUPERADMIN_PASS) {
+      await clearFailedAttempts(cleanInput);
       return res.status(200).json({
         success: true,
         user: {
@@ -285,6 +272,7 @@ export const login = async (req, res) => {
       });
 
       if (user && user.passwordHash === hashPassword(password)) {
+        await clearFailedAttempts(cleanInput);
         const allowedRoles = ['superadmin', 'admin', 'digital_marketing_manager', 'operations_manager'];
         const userRole = user.email === SUPERADMIN_EMAIL
           ? 'superadmin'
@@ -303,56 +291,16 @@ export const login = async (req, res) => {
       console.warn('DB lookup failed, checking admin only:', e.message);
     }
 
-    return res.status(401).json({ success: false, error: 'Invalid username/email or password' });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
-};
-
-export const createStaffAccount = async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body || {};
-    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
-    const cleanRole = String(role || 'admin').toLowerCase();
-    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
-      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
+    const attempt = await recordFailedAttempt(cleanInput);
+    if (attempt.locked) {
+      return res.status(429).json({
+        success: false,
+        error: '3 incorrect password attempts detected. Your account is locked for 24 hours.'
+      });
     }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanUsername = cleanEmail.split('@')[0];
-    const staffDoc = {
-      id: 'staff_' + Date.now(),
-      name: name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: cleanRole,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $set: staffDoc },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.warn('[Staff API] DB write warning:', e.message);
-    }
-
-    return res.status(201).json({
-      success: true,
-      staff: {
-        id: staffDoc.id,
-        name: staffDoc.name,
-        username: staffDoc.username,
-        email: staffDoc.email,
-        role: staffDoc.role,
-        status: staffDoc.status,
-        createdAt: staffDoc.createdAt
-      }
+    return res.status(401).json({
+      success: false,
+      error: `Invalid username/email or password (${attempt.count}/${MAX_FAILED_ATTEMPTS} attempts before 24-hour lockout)`
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -412,56 +360,6 @@ export const register = async (req, res) => {
   }
 };
 
-export const createStaffAccount = async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body || {};
-    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
-    const cleanRole = String(role || 'admin').toLowerCase();
-    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
-      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
-    }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanUsername = cleanEmail.split('@')[0];
-    const staffDoc = {
-      id: 'staff_' + Date.now(),
-      name: name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: cleanRole,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $set: staffDoc },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.warn('[Staff API] DB write warning:', e.message);
-    }
-
-    return res.status(201).json({
-      success: true,
-      staff: {
-        id: staffDoc.id,
-        name: staffDoc.name,
-        username: staffDoc.username,
-        email: staffDoc.email,
-        role: staffDoc.role,
-        status: staffDoc.status,
-        createdAt: staffDoc.createdAt
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
-};
-
 export const resetPassword = async (req, res) => {
   try {
     const { email, password, newPassword, otp } = req.body || {};
@@ -514,8 +412,19 @@ export const resetPassword = async (req, res) => {
     }
 
     if (!verified) {
-      return res.status(400).json({ success: false, error: 'Invalid or expired verification code. Please check your email.' });
+      const attempt = await recordFailedAttempt(cleanEmail);
+      if (attempt.locked) {
+        return res.status(429).json({
+          success: false,
+          error: '3 incorrect OTP attempts detected. Your account is locked for 24 hours.'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        error: `Invalid or expired verification code (${attempt.count}/${MAX_FAILED_ATTEMPTS} attempts before 24-hour lockout).`
+      });
     }
+    await clearFailedAttempts(cleanEmail);
 
     const passwordHash = hashPassword(finalPassword);
 
@@ -541,56 +450,6 @@ export const resetPassword = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'Password has been successfully updated'
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
-};
-
-export const createStaffAccount = async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body || {};
-    const validRoles = ['admin', 'digital_marketing_manager', 'operations_manager'];
-    const cleanRole = String(role || 'admin').toLowerCase();
-    if (!name || !email || !password || !validRoles.includes(cleanRole)) {
-      return res.status(400).json({ success: false, error: 'Valid name, email, password, and staff role required' });
-    }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanUsername = cleanEmail.split('@')[0];
-    const staffDoc = {
-      id: 'staff_' + Date.now(),
-      name: name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      role: cleanRole,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $set: staffDoc },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.warn('[Staff API] DB write warning:', e.message);
-    }
-
-    return res.status(201).json({
-      success: true,
-      staff: {
-        id: staffDoc.id,
-        name: staffDoc.name,
-        username: staffDoc.username,
-        email: staffDoc.email,
-        role: staffDoc.role,
-        status: staffDoc.status,
-        createdAt: staffDoc.createdAt
-      }
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });

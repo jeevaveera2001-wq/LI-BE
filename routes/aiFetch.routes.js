@@ -32,9 +32,16 @@ async function dispatchEmailViaHttpsOrSmtp({ type, subject, text, userEmail, use
     });
     if (relayResp.ok) {
       const data = await relayResp.json();
-      if (data?.success) return true;
+      if (data?.success) {
+        console.log(`[Email Relay] Dispatched "${subject}" via Vercel HTTPS relay`);
+        return true;
+      }
+    } else {
+      console.warn(`[Email Relay] Vercel HTTPS relay returned HTTP ${relayResp.status}`);
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[Email Relay] Vercel HTTPS relay error:', e.message);
+  }
 
   // 2. Fallback to direct SMTP (works locally)
   try {
@@ -46,8 +53,10 @@ async function dispatchEmailViaHttpsOrSmtp({ type, subject, text, userEmail, use
       subject,
       text
     });
+    console.log(`[Email SMTP] Dispatched "${subject}" via direct SMTP`);
     return true;
   } catch (err) {
+    console.warn('[Email SMTP] Direct SMTP error:', err.message);
     return false;
   }
 }
@@ -476,12 +485,13 @@ router.post('/publish', (req, res) => {
 });
 
 // Helper: Real YouTube search scraper (India-only: gl=IN, India keyword enforced)
-async function searchYouTubeReal(query = 'BGMI India live tournament') {
+async function searchYouTubeReal(query = 'BGMI India live tournament', { liveOnly = false } = {}) {
   const indiaQuery = query.toLowerCase().includes('india') ? query : `${query} India`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 7000);
   try {
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(indiaQuery)}&gl=IN&hl=en`;
+    const liveParam = liveOnly ? '&sp=EgJAAQ%253D%253D' : '';
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(indiaQuery)}&gl=IN&hl=en${liveParam}`;
     const resp = await fetch(url, {
       signal: controller.signal,
       headers: {
@@ -504,18 +514,28 @@ async function searchYouTubeReal(query = 'BGMI India live tournament') {
       for (const item of items) {
         const v = item?.videoRenderer;
         if (!v || !v.videoId) continue;
+        const isLiveBadge = Array.isArray(v.badges) && v.badges.some(
+          (b) => b?.metadataBadgeRenderer?.style === 'BADGE_STYLE_TYPE_LIVE_NOW' || b?.metadataBadgeRenderer?.label === 'LIVE'
+        );
+        const isLiveOverlay = Array.isArray(v.thumbnailOverlays) && v.thumbnailOverlays.some(
+          (o) => o?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE'
+        );
+        const isLiveNow = isLiveBadge || isLiveOverlay;
+        if (liveOnly && !isLiveNow) continue;
+
         const title = v.title?.runs?.map((r) => r.text).join('') || 'YouTube Video';
         const channelName = v.ownerText?.runs?.[0]?.text || 'YouTube Channel';
         const channelLogo =
           v.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails?.[0]?.url || '';
         const views = v.shortViewCountText?.simpleText || v.viewCountText?.simpleText || '';
-        const publishedTime = v.publishedTimeText?.simpleText || '';
+        const publishedTime = isLiveNow ? 'LIVE NOW' : (v.publishedTimeText?.simpleText || '');
         const thumbnail = `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`;
 
         videos.push({
           id: `yt_${v.videoId}`,
           platform: 'youtube',
           videoId: v.videoId,
+          isLiveNow,
           title,
           channelName,
           channelLogo,
@@ -582,16 +602,17 @@ async function searchInstagramReal(query = 'BGMI esports India') {
     const enrichedSocial = await Promise.all(
       results.map(async (item) => {
         const meta = await fetchOfficialMetadata(item.url);
-        // Fall back to profile picture (channelLogo) if cover image is unavailable
+        // Strict rule: if IG/FB item has no real cover image, exclude it completely
+        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
         return {
           ...item,
-          url: meta?.finalUrl || item.url,
-          thumbnail: meta?.cardImage || item.channelLogo
+          url: meta.finalUrl || item.url,
+          thumbnail: meta.cardImage
         };
       })
     );
 
-    return enrichedSocial.filter((item) => item && item.thumbnail);
+    return enrichedSocial.filter(Boolean);
   } catch (err) {
     console.warn('[Social Searcher] Instagram search warning:', err.message);
     return [];
@@ -645,16 +666,17 @@ async function searchFacebookReal(query = 'BGMI live tournament India') {
     const enrichedSocial = await Promise.all(
       results.map(async (item) => {
         const meta = await fetchOfficialMetadata(item.url);
-        // Fall back to profile picture (channelLogo) if cover image is unavailable
+        // Strict rule: if IG/FB item has no real cover image, exclude it completely
+        if (!meta?.cardImage || !meta.cardImage.startsWith('http')) return null;
         return {
           ...item,
-          url: meta?.finalUrl || item.url,
-          thumbnail: meta?.cardImage || item.channelLogo
+          url: meta.finalUrl || item.url,
+          thumbnail: meta.cardImage
         };
       })
     );
 
-    return enrichedSocial.filter((item) => item && item.thumbnail);
+    return enrichedSocial.filter(Boolean);
   } catch (err) {
     console.warn('[Social Searcher] Facebook search warning:', err.message);
     return [];
@@ -676,12 +698,20 @@ let hourlySocialCache = {
 };
 
 async function runHourlyIndiaSocialResearch() {
-  const defaultQuery = 'BGMI Free Fire PUBG Mobile India live tournament';
-  const [ytResults, igResults, fbResults] = await Promise.all([
-    searchYouTubeReal(defaultQuery),
-    searchInstagramReal(defaultQuery),
-    searchFacebookReal(defaultQuery)
+  const defaultQuery = 'BGMI Free Fire Chess live tournament India';
+  const [bgmiLive, ffLive, chessLive, igResults, fbResults] = await Promise.all([
+    searchYouTubeReal('BGMI live tournament India', { liveOnly: true }),
+    searchYouTubeReal('Free Fire live tournament India', { liveOnly: true }),
+    searchYouTubeReal('Chess India live tournament', { liveOnly: true }),
+    searchInstagramReal('BGMI Free Fire live tournament India'),
+    searchFacebookReal('BGMI Free Fire live tournament India')
   ]);
+  const ytSeen = new Set();
+  const ytResults = [...bgmiLive, ...ffLive, ...chessLive].filter((v) => {
+    if (!v || !v.videoId || ytSeen.has(v.videoId)) return false;
+    ytSeen.add(v.videoId);
+    return true;
+  });
   const now = Date.now();
   hourlySocialCache = {
     region: 'India Only',
@@ -693,7 +723,7 @@ async function runHourlyIndiaSocialResearch() {
     facebookCount: fbResults.length,
     results: [...ytResults, ...igResults, ...fbResults]
   };
-  console.log(`[Social Searcher] Hourly India research completed: ${hourlySocialCache.results.length} items`);
+  console.log(`[Broadcast Live AI] Hourly India live research completed: ${hourlySocialCache.results.length} active live items (ended streams removed)`);
   sendSocialResearchEmailDigest({
     query: defaultQuery,
     platform: 'all',
@@ -783,6 +813,189 @@ router.post('/notify-email', async (req, res) => {
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
+});
+
+// =========================================================================
+// DAILY ESPORTS NEWS BLOG GENERATOR (Min 5 Daily Blogs + Daily Email Reminder)
+// =========================================================================
+let dailyEsportsBlogsCache = {
+  lastGeneratedAt: null,
+  nextRunAt: null,
+  count: 0,
+  blogs: []
+};
+
+async function fetchEsportsNewsArticleDetails(rawUrl) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5500);
+  try {
+    const resp = await fetch(rawUrl, {
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-IN,en;q=0.9'
+      }
+    });
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    const ogImage =
+      html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+      html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+      '';
+    if (!ogImage || !ogImage.startsWith('http')) return null;
+
+    const ogDesc =
+      html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+      html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+      '';
+
+    const paragraphs = [];
+    const pRegex = /<p[^>]*>([\s\S]*?)<\/p>/gi;
+    let pMatch;
+    while ((pMatch = pRegex.exec(html)) !== null && paragraphs.length < 4) {
+      const cleanP = decodeHtmlEntities(pMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      if (cleanP.length >= 60 && !cleanP.toLowerCase().includes('cookie')) {
+        paragraphs.push(cleanP);
+      }
+    }
+
+    const extraImages = [];
+    const imgRegex = /<img[^>]+src=["'](https:\/\/[^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi;
+    let imgMatch;
+    while ((imgMatch = imgRegex.exec(html)) !== null && extraImages.length < 3) {
+      const imgUrl = imgMatch[1];
+      if (imgUrl !== ogImage && !imgUrl.includes('logo') && !imgUrl.includes('icon')) {
+        extraImages.push(imgUrl);
+      }
+    }
+
+    const body = paragraphs.length > 0 ? paragraphs.join('\n\n') : decodeHtmlEntities(ogDesc).trim();
+    if (!body || body.length < 50) return null;
+
+    return {
+      finalUrl: resp.url || rawUrl,
+      coverImage: ogImage,
+      body,
+      extraImages
+    };
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const q = encodeURIComponent(
+      '(site:esportsinsider.com OR site:afkgaming.com OR site:talkesport.com OR site:dotesports.com OR site:chess.com OR site:liquipedia.net) esports tournament news'
+    );
+    const rssUrl = `https://news.google.com/rss/search?q=${q}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const resp = await fetch(rssUrl, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'LiveTournaments.in/1.0 (+https://livetournaments.in)' }
+    });
+    if (!resp.ok) return dailyEsportsBlogsCache;
+    const xml = await resp.text();
+    const candidates = [];
+    const itemRegex = /<item>([\s\S]*?)<\/item>/g;
+    let match;
+    while ((match = itemRegex.exec(xml)) !== null && candidates.length < 18) {
+      const block = match[1];
+      const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '';
+      const rawLink = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '';
+      const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+      const rawSource = block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] || 'Official Esports';
+      const title = decodeHtmlEntities(rawTitle).replace(/\s+-\s+[^-]+$/, '').trim();
+      const url = decodeHtmlEntities(rawLink);
+      if (title && url) {
+        candidates.push({
+          title,
+          url,
+          sourceName: decodeHtmlEntities(rawSource),
+          publishedAt: rawPubDate ? new Date(rawPubDate).toISOString() : new Date().toISOString()
+        });
+      }
+    }
+
+    const enriched = await Promise.all(
+      candidates.map(async (item, idx) => {
+        const details = await fetchEsportsNewsArticleDetails(item.url);
+        if (!details) return null; // Enforces Check 1 (coverImage), Check 2 (title), Check 3 (body)
+        return {
+          id: `news_blog_${Date.now()}_${idx}`,
+          title: item.title,
+          category: 'Esports News',
+          coverImage: details.coverImage,
+          image: details.coverImage,
+          extraImages: details.extraImages,
+          excerpt: details.body.slice(0, 180) + (details.body.length > 180 ? '...' : ''),
+          content: details.body,
+          sourceName: item.sourceName,
+          sourceUrl: details.finalUrl,
+          author: 'LiveTournaments.in Esports News Desk',
+          publishedAt: item.publishedAt,
+          date: new Date(item.publishedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+          verifiedChecks: {
+            hasCoverImage: true,
+            hasHeading: true,
+            hasBody: true,
+            extraImagesCount: details.extraImages.length
+          }
+        };
+      })
+    );
+
+    const seenCovers = new Set();
+    const verifiedBlogs = enriched.filter((b) => {
+      if (!b || !b.coverImage) return false;
+      const key = b.coverImage.split('?')[0].toLowerCase();
+      if (seenCovers.has(key)) return false;
+      seenCovers.add(key);
+      return true;
+    }).slice(0, 8);
+
+    const now = Date.now();
+    dailyEsportsBlogsCache = {
+      lastGeneratedAt: new Date(now).toISOString(),
+      nextRunAt: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
+      count: verifiedBlogs.length,
+      blogs: verifiedBlogs
+    };
+
+    if (sendReminder && verifiedBlogs.length > 0) {
+      const summaryLines = verifiedBlogs.map((b, i) => `${i + 1}. ${b.title} (${b.sourceName})\n   Link: ${b.sourceUrl}`).join('\n\n');
+      dispatchEmailViaHttpsOrSmtp({
+        type: 'DAILY_ESPORTS_NEWS_BLOGS',
+        subject: `[LT.IN Daily Esports News] ${verifiedBlogs.length} Verified Blogs Ready`,
+        userEmail: OFFICIAL_LT_EMAIL,
+        userName: 'Esports News AI',
+        details: { count: verifiedBlogs.length, generatedAt: dailyEsportsBlogsCache.lastGeneratedAt },
+        text: `Daily Esports News Reminder (${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST)\n\n${verifiedBlogs.length} verified esports blogs generated (each checked for Cover Image, Heading, and Message Body):\n\n${summaryLines}`
+      }).catch(() => {});
+    }
+
+    return dailyEsportsBlogsCache;
+  } catch (err) {
+    console.warn('[Esports News] Daily blog generation warning:', err.message);
+    return dailyEsportsBlogsCache;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+setTimeout(() => { runDailyEsportsNewsBlogs({ sendReminder: false }).catch(() => {}); }, 3500);
+setInterval(() => { runDailyEsportsNewsBlogs({ sendReminder: true }).catch(() => {}); }, 24 * 60 * 60 * 1000);
+
+// GET /api/ai-fetch/esports-news
+router.get('/esports-news', async (req, res) => {
+  if (!dailyEsportsBlogsCache.lastGeneratedAt || req.query.refresh === '1') {
+    await runDailyEsportsNewsBlogs({ sendReminder: req.query.refresh === '1' });
+  }
+  return res.status(200).json({ success: true, ...dailyEsportsBlogsCache });
 });
 
 export default router;

@@ -889,6 +889,7 @@ async function fetchEsportsNewsArticleDetails(rawUrl) {
 
 async function runDailyEsportsNewsBlogs({ sendReminder = true } = {}) {
   const directFeeds = [
+    { url: 'https://www.dexerto.com/esports/feed/', sourceName: 'Dexerto Esports' },
     { url: 'https://www.talkesport.com/feed/', sourceName: 'TalkEsport' },
     { url: 'https://www.chess.com/rss/news', sourceName: 'Chess.com Official' },
     { url: 'https://www.bing.com/news/search?q=esports+BGMI+Free+Fire+Chess+tournament&format=rss', sourceName: 'Microsoft Bing News' }

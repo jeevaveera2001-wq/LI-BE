@@ -455,3 +455,88 @@ export const resetPassword = async (req, res) => {
     return res.status(500).json({ success: false, error: error.message });
   }
 };
+
+export const googleAuth = async (req, res) => {
+  try {
+    const { credential, subscriptionRef } = req.body || {};
+    if (!credential) {
+      return res.status(400).json({ success: false, error: 'Google ID token credential is required' });
+    }
+
+    const tokenResp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    if (!tokenResp.ok) {
+      return res.status(401).json({ success: false, error: 'Invalid Google sign-in token' });
+    }
+    const payload = await tokenResp.json();
+    const cleanEmail = String(payload.email || '').toLowerCase().trim();
+    const name = String(payload.name || cleanEmail.split('@')[0] || 'Player').trim();
+    if (!cleanEmail) {
+      return res.status(400).json({ success: false, error: 'Google account email not available' });
+    }
+
+    const staffRoles = ['superadmin', 'super_admin', 'admin', 'digital_marketing_manager', 'operations_manager'];
+    let existingUser = null;
+    try {
+      const { db } = await connectToDatabase();
+      existingUser = await db.collection('users').findOne({ email: cleanEmail });
+    } catch (e) {}
+
+    const existingRole = (existingUser?.role || '').toLowerCase();
+    const isStaff = cleanEmail === SUPERADMIN_EMAIL || staffRoles.includes(existingRole);
+
+    if (existingUser) {
+      return res.status(200).json({
+        success: true,
+        exemptFromFee: isStaff,
+        user: {
+          username: existingUser.username || cleanEmail.split('@')[0],
+          email: cleanEmail,
+          name: existingUser.name || name,
+          role: cleanEmail === SUPERADMIN_EMAIL ? 'superadmin' : (isStaff ? existingRole : 'user')
+        }
+      });
+    }
+
+    // Regular new user via Google must complete ₹1/month Auto-Pay subscription (Staff are exempt)
+    if (!subscriptionRef) {
+      return res.status(200).json({
+        success: true,
+        requiresSubscription: true,
+        googleProfile: { email: cleanEmail, name }
+      });
+    }
+
+    const newUser = {
+      id: 'usr_' + Date.now(),
+      name,
+      username: cleanEmail.split('@')[0],
+      email: cleanEmail,
+      role: 'user',
+      authProvider: 'google',
+      signupFeePaid: 1,
+      subscriptionRef: String(subscriptionRef),
+      createdAt: new Date().toISOString()
+    };
+
+    try {
+      const { db } = await connectToDatabase();
+      await db.collection('users').updateOne(
+        { email: cleanEmail },
+        { $setOnInsert: newUser },
+        { upsert: true }
+      );
+    } catch (e) {}
+
+    return res.status(201).json({
+      success: true,
+      user: {
+        username: newUser.username,
+        email: newUser.email,
+        name: newUser.name,
+        role: 'user'
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};

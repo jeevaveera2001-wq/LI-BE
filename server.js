@@ -8,6 +8,7 @@ import sponsorsRoutes from './routes/sponsors.routes.js';
 import tournamentsRoutes, { gamesList, newsList } from './routes/tournaments.routes.js';
 import aiFetchRoutes from './routes/aiFetch.routes.js';
 import instagramRoutes from './routes/instagram.routes.js';
+import paymentsRoutes from './routes/payments.routes.js';
 import { sendOtp } from './controllers/auth.controller.js';
 import { connectToDatabase } from './config/db.js';
 
@@ -44,6 +45,7 @@ app.use('/api/sponsors', sponsorsRoutes);
 app.use('/api/tournaments', tournamentsRoutes);
 app.use('/api/ai-fetch', aiFetchRoutes);
 app.use('/api/instagram', instagramRoutes);
+app.use('/api/payments', paymentsRoutes);
 app.get('/api/games', (req, res) => res.json(gamesList));
 app.get('/api/news', (req, res) => res.json(newsList));
 

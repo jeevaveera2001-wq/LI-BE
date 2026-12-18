@@ -497,44 +497,11 @@ export const googleAuth = async (req, res) => {
       });
     }
 
-    // Regular new user via Google must complete ₹1/month Auto-Pay subscription (Staff are exempt)
-    if (!subscriptionRef) {
-      return res.status(200).json({
-        success: true,
-        requiresSubscription: true,
-        googleProfile: { email: cleanEmail, name }
-      });
-    }
-
-    const newUser = {
-      id: 'usr_' + Date.now(),
-      name,
-      username: cleanEmail.split('@')[0],
-      email: cleanEmail,
-      role: 'user',
-      authProvider: 'google',
-      signupFeePaid: 1,
-      subscriptionRef: String(subscriptionRef),
-      createdAt: new Date().toISOString()
-    };
-
-    try {
-      const { db } = await connectToDatabase();
-      await db.collection('users').updateOne(
-        { email: cleanEmail },
-        { $setOnInsert: newUser },
-        { upsert: true }
-      );
-    } catch (e) {}
-
-    return res.status(201).json({
-      success: true,
-      user: {
-        username: newUser.username,
-        email: newUser.email,
-        name: newUser.name,
-        role: 'user'
-      }
+    // Must register first (with ₹1/month Auto-Pay) before using Continue with Google
+    return res.status(403).json({
+      success: false,
+      requiresRegistration: true,
+      error: 'Account not registered yet. Please complete registration first, then you can sign in directly with Continue with Google.'
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
